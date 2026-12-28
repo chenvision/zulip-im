@@ -1,0 +1,156 @@
+from unittest.mock import DEFAULT, patch
+
+from typing_extensions import override
+
+from zerver.actions.message_forward import forward_messages
+from zerver.actions.message_send import SentMessageResult, do_send_messages
+from zerver.lib.addressee import Addressee
+from zerver.lib.exceptions import JsonableError
+from zerver.lib.test_classes import ZulipTestCase
+from zerver.models import Client, Message, UserMessage
+from zerver.models.recipients import get_direct_message_group_user_ids
+from zerver.tornado.django_api import send_event_on_commit
+
+
+class ForwardMessagesTest(ZulipTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.sender = self.example_user("hamlet")
+        self.author = self.example_user("othello")
+        self.other = self.example_user("cordelia")
+        self.client_info, _ = Client.objects.get_or_create(name="website")
+        self.target = Addressee.for_user_profile(self.other)
+        self.first = self.send_personal_message(self.author, self.sender, "first")
+        self.skipped = self.send_personal_message(self.author, self.sender, "skipped")
+        self.second = self.send_personal_message(self.author, self.sender, "second")
+        self.third = self.send_personal_message(self.author, self.sender, "third")
+        self.ids = [self.third, self.first, self.second]
+
+    def counts(self) -> tuple[int, int]:
+        return Message.objects.count(), UserMessage.objects.count()
+
+    def assert_rejected(self, ids: list[int], target: Addressee) -> None:
+        before = self.counts()
+        with self.captureOnCommitCallbacks() as callbacks, self.assertRaises(JsonableError):
+            forward_messages(self.sender, self.client_info, ids, target)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(callbacks, [])
+
+    def test_non_contiguous_direct_messages(self) -> None:
+        before = Message.objects.count()
+        with patch(
+            "zerver.actions.message_forward.do_send_messages", wraps=do_send_messages
+        ) as send:
+            pairs = forward_messages(self.sender, self.client_info, self.ids, self.target)
+        send.assert_called_once()
+        self.assertEqual(Message.objects.count(), before + 3)
+        self.assertEqual([old for old, new in pairs], self.ids)
+        self.assertEqual(len({new for old, new in pairs}), 3)
+        for (old, new), text in zip(pairs, ["third", "first", "second"], strict=True):
+            msg = Message.objects.get(id=new)
+            self.assertNotIn(new, self.ids)
+            self.assertEqual(msg.sender, self.sender)
+            self.assertIn(self.author.full_name, msg.content)
+            self.assertIn(text, msg.content)
+            self.assertNotIn("skipped", msg.content)
+            self.assertEqual(
+                set(get_direct_message_group_user_ids(msg.recipient)),
+                {self.sender.id, self.other.id},
+            )
+
+    def test_group_direct_messages(self) -> None:
+        users = [self.author, self.other]
+        target = Addressee.for_user_profiles(users)
+        pairs = forward_messages(self.sender, self.client_info, self.ids, target)
+        self.assertEqual(len(pairs), 3)
+        for old, new in pairs:
+            msg = Message.objects.get(id=new)
+            self.assertEqual(
+                set(get_direct_message_group_user_ids(msg.recipient)),
+                {self.sender.id, self.author.id, self.other.id},
+            )
+
+    def test_channel_topic(self) -> None:
+        stream = self.subscribe(self.sender, "Forward destination")
+        target = Addressee.for_stream_id(stream.id, "Selected topic")
+        pairs = forward_messages(self.sender, self.client_info, self.ids, target)
+        self.assertEqual(len(pairs), 3)
+        for old, new in pairs:
+            msg = Message.objects.get(id=new)
+            self.assertEqual(msg.recipient_id, stream.recipient_id)
+            self.assertEqual(msg.topic_name(), "Selected topic")
+
+    def test_missing_source(self) -> None:
+        missing = Message.objects.latest("id").id + 1
+        self.assert_rejected([missing], self.target)
+
+    def test_inaccessible_source(self) -> None:
+        private = self.send_personal_message(self.author, self.other, "private")
+        self.assert_rejected([private], self.target)
+
+    def test_inaccessible_channel(self) -> None:
+        stream = self.make_stream("Private destination", invite_only=True)
+        self.assert_rejected(self.ids, Addressee.for_stream_id(stream.id, "topic"))
+
+    def test_invalid_selection(self) -> None:
+        for ids in [[], [self.first, self.first], list(range(1, 102)), [0], [-1]]:
+            with self.subTest(ids=ids):
+                self.assert_rejected(ids, self.target)
+
+    def test_unsupported_middle_source(self) -> None:
+        for content in ["https://example.com", "[file](/user_uploads/1/ab/private.txt)"]:
+            mid = self.send_personal_message(self.author, self.sender, content)
+            with patch("zerver.actions.message_forward.do_send_messages") as send:
+                self.assert_rejected([self.first, mid, self.third], self.target)
+                send.assert_not_called()
+
+    def test_rollback_after_writes_and_event_registration(self) -> None:
+        before = self.counts()
+        # Register the first event normally, then fail during the second.
+        with (
+            self.captureOnCommitCallbacks() as callbacks,
+            patch(
+                "zerver.actions.message_send.send_event_on_commit",
+                wraps=send_event_on_commit,
+                side_effect=[DEFAULT, RuntimeError("forced failure")],
+            ) as notify,
+            self.assertRaisesRegex(RuntimeError, "forced failure"),
+        ):
+            forward_messages(self.sender, self.client_info, self.ids, self.target)
+        self.assertEqual(notify.call_count, 2)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(callbacks, [])
+
+    def test_non_consecutive_result_ids(self) -> None:
+        new_ids = [501, 507, 523]
+        results = [SentMessageResult(mid, "", "", None) for mid in new_ids]
+        with patch("zerver.actions.message_forward.do_send_messages", return_value=results):
+            pairs = forward_messages(self.sender, self.client_info, self.ids, self.target)
+        self.assertEqual(pairs, list(zip(self.ids, new_ids, strict=True)))
+
+    def test_original_messages_and_read_flags_unchanged(self) -> None:
+        sources = Message.objects.filter(id__in=self.ids).order_by("id")
+        states = UserMessage.objects.filter(message_id__in=self.ids).order_by("id")
+        original = list(sources.values())
+        flags = list(states.values_list("id", "flags"))
+        forward_messages(self.sender, self.client_info, self.ids, self.target)
+        self.assertEqual(list(sources.values()), original)
+        self.assertEqual(list(states.values_list("id", "flags")), flags)
+
+    def test_mentions_remain_literal(self) -> None:
+        stream = self.subscribe(self.sender, "Mention destination")
+        self.subscribe(self.other, stream.name)
+        target = Addressee.for_stream_id(stream.id, "topic")
+        text = f"@**{self.other.full_name}** @**all** @**topic** @*team*\n```\n@**everyone**"
+        mid = self.send_personal_message(self.author, self.sender, text)
+        [(old, new)] = forward_messages(self.sender, self.client_info, [mid], target)
+        self.assertEqual(old, mid)
+        msg = Message.objects.get(id=new)
+        self.assertIn(text, msg.content)
+        self.assertNotIn("user-mention", msg.rendered_content or "")
+        state = UserMessage.objects.get(message_id=new, user_profile=self.other)
+        self.assertFalse(state.flags.group_mentioned)
+        self.assertFalse(state.flags.mentioned)
+        self.assertFalse(state.flags.stream_wildcard_mentioned)
+        self.assertFalse(state.flags.topic_wildcard_mentioned)
