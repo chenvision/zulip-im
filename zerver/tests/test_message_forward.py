@@ -6,7 +6,12 @@ from typing_extensions import override
 
 from zerver.actions.create_user import do_create_user
 from zerver.actions.message_forward import forward_messages
-from zerver.actions.message_send import SentMessageResult, do_send_messages
+from zerver.actions.message_send import (
+    SentMessageResult,
+    check_message,
+    do_send_messages,
+    get_recipients_for_user_creation_events,
+)
 from zerver.actions.muted_users import do_mute_user
 from zerver.actions.realm_settings import do_change_realm_permission_group_setting
 from zerver.actions.streams import do_change_stream_group_based_setting
@@ -216,9 +221,16 @@ class ForwardMessagesTest(ZulipTestCase):
             self.sender.realm,
             "Forward Guest",
             role=UserProfile.ROLE_GUEST,
+            add_initial_stream_subscriptions=False,
             acting_user=None,
         )
         target = Addressee.for_user_profiles([guest, self.other])
+        self.assertEqual(
+            get_recipients_for_user_creation_events(
+                self.sender.realm, self.sender, [guest, self.other]
+            ),
+            {self.sender: {guest.id}, self.other: {guest.id}},
+        )
         with (
             patch("zerver.tornado.event_queue.process_notification") as notify,
             self.captureOnCommitCallbacks(execute=True),
@@ -335,7 +347,8 @@ class ForwardMessagesTest(ZulipTestCase):
         self.assertEqual(self.counts(), before)
 
     def test_limit_and_invalid_ids(self) -> None:
-        for ids in [[True], [2**128]]:
+        invalid: list[list[int]] = [[True], [2**128]]
+        for ids in invalid:
             with patch("zerver.actions.message_forward.access_message") as access:
                 self.assert_rejected(ids, self.target)
                 access.assert_not_called()
@@ -453,3 +466,9 @@ class ForwardMessagesTest(ZulipTestCase):
     def test_upload_path_in_literal_text(self) -> None:
         mid = self.send_personal_message(self.author, self.sender, "The user_uploads/ directory")
         self.assert_rejected([mid], self.target)
+
+    def test_reject_unexpected_renderer_output(self) -> None:
+        request = check_message(self.sender, self.client_info, self.target, "literal")
+        request.rendering_result.potential_attachment_path_ids.append("unexpected")
+        with patch("zerver.actions.message_forward.check_message", return_value=request):
+            self.assert_rejected([self.first], self.target)

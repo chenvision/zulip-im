@@ -5,8 +5,7 @@ from django.db import transaction
 from zerver.actions.message_forward import forward_messages
 from zerver.lib.addressee import Addressee
 from zerver.lib.test_classes import ZulipTransactionTestCase
-from zerver.models import Message, Stream, UserProfile, UserTopic
-from zerver.models.clients import get_client
+from zerver.models import Client, Message, Stream, UserProfile, UserTopic
 
 
 class ForwardCommitTest(ZulipTransactionTestCase):
@@ -21,11 +20,12 @@ class ForwardCommitTest(ZulipTransactionTestCase):
         sender.automatically_unmute_topics_in_muted_streams_policy = (
             UserProfile.AUTOMATICALLY_CHANGE_VISIBILITY_POLICY_NEVER
         )
+        assert stream.recipient_id is not None
         messages = Message.objects.filter(recipient_id=stream.recipient_id, subject=topic)
         topics = UserTopic.objects.filter(stream=stream, topic_name=topic)
         self.assertFalse(messages.exists())
         self.assertFalse(topics.exists())
-        client = get_client("website")
+        client, created = Client.objects.get_or_create(name="test suite")
         try:
             ids = [
                 self.send_stream_message(sender, stream.name, body, topic)
@@ -49,4 +49,6 @@ class ForwardCommitTest(ZulipTransactionTestCase):
         finally:
             messages.delete()
             topics.delete()
+            if created:
+                client.delete()
             stream.save(update_fields=["first_message_id", "is_recently_active"])
