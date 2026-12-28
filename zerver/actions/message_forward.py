@@ -8,7 +8,7 @@ from zerver.lib.addressee import Addressee
 from zerver.lib.exceptions import JsonableError
 from zerver.lib.markdown.fenced_code import get_unused_fence
 from zerver.lib.message import SendMessageRequest, access_message, normalize_body
-from zerver.models import Client, Message, UserProfile
+from zerver.models import Client, Message, Stream, UserProfile
 
 MAX_FORWARD_MESSAGES = 100
 
@@ -46,10 +46,17 @@ def forward_messages(
     if not 1 <= len(source_message_ids) <= MAX_FORWARD_MESSAGES:
         raise JsonableError(_("Select between 1 and 100 messages."))
     ids = list(source_message_ids)
-    if any(type(mid) is not int or mid <= 0 for mid in ids):
+    if any(type(mid) is not int or not 0 < mid <= 2**31 - 1 for mid in ids):
         raise JsonableError(_("Invalid message(s)"))
     if len(set(ids)) != len(ids):
         raise JsonableError(_("Duplicate message IDs are not allowed."))
+
+    # Resolve even a supplied model in the sender's realm. Never mutate an
+    # instance owned by the caller if this transaction later rolls back.
+    if target.is_stream():
+        supplied = target.stream()
+        if supplied is not None:
+            target = Addressee.for_stream_id(supplied.id, target.topic_name())
 
     requests: list[SendMessageRequest] = []
     for mid in ids:
@@ -74,7 +81,22 @@ def forward_messages(
             or rendered.has_image
         ):
             raise JsonableError(_("Cannot safely forward this message."))
+        if not requests and request.stream is not None:
+            # do_send_messages mutates first_message_id and is_recently_active
+            # in place. Keep one instance, still validating every message.
+            target = Addressee.for_stream(request.stream, target.topic_name())
         requests.append(request)
+
+    stream = requests[0].stream
+    if stream is not None and (stream.first_message_id is None or not stream.is_recently_active):
+        # Another batch may have initialized this channel during validation.
+        # Re-read after acquiring the row lock, before allocating message IDs.
+        stream.refresh_from_db(
+            fields=["first_message_id", "is_recently_active"],
+            from_queryset=Stream.objects.filter(realm_id=sender.realm_id).select_for_update(
+                no_key=True
+            ),
+        )
 
     results = do_send_messages(
         requests, mark_as_read=[sender.id] if client.default_read_by_sender() else []

@@ -212,6 +212,6 @@ class ForwardMessagesTest(ZulipTestCase):
         ]
         self.assertCountEqual(additions, [self.sender.id, self.other.id])
         self.assertEqual(
-            [n["event"]["message"]["id"] for n in notices if n["event"]["type"] == "message"],
+            [n["event"]["message"] for n in notices if n["event"]["type"] == "message"],
             [new for old, new in pairs],
         )
