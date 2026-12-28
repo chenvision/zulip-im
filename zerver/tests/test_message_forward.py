@@ -1,5 +1,6 @@
 from unittest.mock import DEFAULT, patch
 
+from django.db import transaction
 from typing_extensions import override
 
 from zerver.actions.create_user import do_create_user
@@ -7,8 +8,18 @@ from zerver.actions.message_forward import forward_messages
 from zerver.actions.message_send import SentMessageResult, do_send_messages
 from zerver.lib.addressee import Addressee
 from zerver.lib.exceptions import JsonableError
+from zerver.lib.message import SendMessageRequest
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.models import Client, Message, UserMessage, UserProfile
+from zerver.models import (
+    Client,
+    DirectMessageGroup,
+    Message,
+    Recipient,
+    Subscription,
+    UserMessage,
+    UserProfile,
+    UserTopic,
+)
 from zerver.models.recipients import get_direct_message_group_user_ids
 from zerver.tornado.django_api import send_event_on_commit
 
@@ -215,3 +226,99 @@ class ForwardMessagesTest(ZulipTestCase):
             [n["event"]["message"] for n in notices if n["event"]["type"] == "message"],
             [new for old, new in pairs],
         )
+
+    def test_rollback_at_each_write_boundary(self) -> None:
+        target = Addressee.for_user_profiles([self.other, self.example_user("prospero")])
+
+        def snapshot() -> tuple[int, ...]:
+            return (
+                *self.counts(),
+                DirectMessageGroup.objects.count(),
+                Recipient.objects.count(),
+                Subscription.objects.count(),
+            )
+
+        before = snapshot()
+        for hook, message_rows, state_rows in [
+            ("do_send_messages", 0, 0),
+            ("do_claim_attachments", 3, 0),
+            ("do_widget_post_save_actions", 3, 9),
+        ]:
+            module = "message_forward" if hook == "do_send_messages" else "message_send"
+
+            def fail(
+                *args: object,
+                message_rows: int = message_rows,
+                state_rows: int = state_rows,
+                **kwargs: object,
+            ) -> None:
+                self.assertEqual(
+                    snapshot(),
+                    (
+                        before[0] + message_rows,
+                        before[1] + state_rows,
+                        before[2] + 1,
+                        before[3] + 1,
+                        before[4] + 3,
+                    ),
+                )
+                raise RuntimeError("after write")
+
+            with (
+                self.subTest(hook=hook),
+                self.captureOnCommitCallbacks() as callbacks,
+                patch(f"zerver.actions.{module}.{hook}", side_effect=fail),
+                self.assertRaisesRegex(RuntimeError, "after write"),
+            ):
+                forward_messages(self.sender, self.client_info, self.ids, target)
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(callbacks, [])
+
+    def test_metadata_and_result_mismatch_rollback(self) -> None:
+        stream = self.subscribe(self.sender, "Rollback channel")
+        stream.is_recently_active = False
+        stream.save(update_fields=["is_recently_active"])
+        self.sender.automatically_follow_topics_policy = (
+            UserProfile.AUTOMATICALLY_CHANGE_VISIBILITY_POLICY_ON_SEND
+        )
+        target = Addressee.for_stream(stream, "follow")
+        topics = UserTopic.objects.filter(stream=stream, user_profile=self.sender)
+        self.assertFalse(topics.exists())
+        before = self.counts()
+
+        def incomplete(
+            requests: list[SendMessageRequest], *, mark_as_read: list[int]
+        ) -> list[SentMessageResult]:
+            results = do_send_messages(requests, mark_as_read=mark_as_read)
+            stream.refresh_from_db()
+            self.assertEqual(stream.first_message_id, results[0].message_id)
+            self.assertTrue(stream.is_recently_active)
+            self.assertTrue(topics.exists())
+            return results[:-1]
+
+        with (
+            self.captureOnCommitCallbacks() as callbacks,
+            patch("zerver.actions.message_forward.do_send_messages", side_effect=incomplete),
+            self.assertRaisesRegex(ValueError, "zip"),
+        ):
+            forward_messages(self.sender, self.client_info, self.ids, target)
+        stream.refresh_from_db()
+        self.assertIsNone(stream.first_message_id)
+        self.assertFalse(stream.is_recently_active)
+        self.assertFalse(topics.exists())
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(callbacks, [])
+
+    def test_outer_transaction_rollback(self) -> None:
+        before = self.counts()
+        with (
+            patch("zerver.tornado.event_queue.process_notification") as notify,
+            self.captureOnCommitCallbacks(execute=True) as callbacks,
+            transaction.atomic(),
+        ):
+            forward_messages(self.sender, self.client_info, self.ids, self.target)
+            notify.assert_not_called()
+            transaction.set_rollback(True)
+        notify.assert_not_called()
+        self.assertEqual(callbacks, [])
+        self.assertEqual(self.counts(), before)
