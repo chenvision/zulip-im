@@ -2,12 +2,13 @@ from unittest.mock import DEFAULT, patch
 
 from typing_extensions import override
 
+from zerver.actions.create_user import do_create_user
 from zerver.actions.message_forward import forward_messages
 from zerver.actions.message_send import SentMessageResult, do_send_messages
 from zerver.lib.addressee import Addressee
 from zerver.lib.exceptions import JsonableError
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.models import Client, Message, UserMessage
+from zerver.models import Client, Message, UserMessage, UserProfile
 from zerver.models.recipients import get_direct_message_group_user_ids
 from zerver.tornado.django_api import send_event_on_commit
 
@@ -154,3 +155,63 @@ class ForwardMessagesTest(ZulipTestCase):
         self.assertFalse(state.flags.mentioned)
         self.assertFalse(state.flags.stream_wildcard_mentioned)
         self.assertFalse(state.flags.topic_wildcard_mentioned)
+
+    def test_empty_and_existing_channel(self) -> None:
+        for by_name in (True, False):
+            with self.subTest(by_name=by_name):
+                stream = self.subscribe(self.sender, f"Forward history {by_name}")
+                self.assertIsNone(stream.first_message_id)
+                target = (
+                    Addressee.for_stream_name(stream.name, "topic")
+                    if by_name
+                    else Addressee.for_stream_id(stream.id, "topic")
+                )
+                pairs = forward_messages(self.sender, self.client_info, self.ids, target)
+                stream.refresh_from_db()
+                self.assertEqual(stream.first_message_id, pairs[0][1])
+                forward_messages(self.sender, self.client_info, self.ids, target)
+                stream.refresh_from_db()
+                self.assertEqual(stream.first_message_id, pairs[0][1])
+
+    def test_reactivate_once(self) -> None:
+        stream = self.subscribe(self.sender, "Inactive channel")
+        stream.is_recently_active = False
+        stream.save(update_fields=["is_recently_active"])
+        target = Addressee.for_stream_id(stream.id, "topic")
+        with patch("zerver.actions.message_send.notify_stream_is_recently_active_update") as notify:
+            pairs = forward_messages(self.sender, self.client_info, self.ids, target)
+        stream.refresh_from_db()
+        notify.assert_called_once_with(stream, True)
+        self.assertTrue(stream.is_recently_active)
+        self.assertEqual(stream.first_message_id, pairs[0][1])
+
+    def test_new_guest_group_notifications(self) -> None:
+        self.set_up_db_for_testing_user_access()
+        self.sender.realm.refresh_from_db()
+        guest = do_create_user(
+            "forward-guest@zulip.com",
+            None,
+            self.sender.realm,
+            "Forward Guest",
+            role=UserProfile.ROLE_GUEST,
+            acting_user=None,
+        )
+        target = Addressee.for_user_profiles([guest, self.other])
+        with (
+            patch("zerver.tornado.event_queue.process_notification") as notify,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            pairs = forward_messages(self.sender, self.client_info, self.ids, target)
+        notices = [call.args[0] for call in notify.call_args_list]
+        additions = [
+            n["event"]["person"]["user_id"]
+            for n in notices
+            if n["event"]["type"] == "realm_user"
+            and n["event"]["op"] == "add"
+            and guest.id in n["users"]
+        ]
+        self.assertCountEqual(additions, [self.sender.id, self.other.id])
+        self.assertEqual(
+            [n["event"]["message"]["id"] for n in notices if n["event"]["type"] == "message"],
+            [new for old, new in pairs],
+        )
