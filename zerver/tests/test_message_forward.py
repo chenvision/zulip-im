@@ -1,25 +1,36 @@
 from unittest.mock import DEFAULT, patch
 
+from django.conf import settings
 from django.db import transaction
 from typing_extensions import override
 
 from zerver.actions.create_user import do_create_user
 from zerver.actions.message_forward import forward_messages
 from zerver.actions.message_send import SentMessageResult, do_send_messages
+from zerver.actions.muted_users import do_mute_user
+from zerver.actions.realm_settings import do_change_realm_permission_group_setting
+from zerver.actions.streams import do_change_stream_group_based_setting
+from zerver.actions.user_groups import check_add_user_group
 from zerver.lib.addressee import Addressee
+from zerver.lib.attachments import validate_attachment_request
 from zerver.lib.exceptions import JsonableError
 from zerver.lib.message import SendMessageRequest
 from zerver.lib.test_classes import ZulipTestCase
+from zerver.lib.upload import upload_message_attachment
 from zerver.models import (
+    Attachment,
     Client,
     DirectMessageGroup,
     Message,
+    NamedUserGroup,
     Recipient,
     Subscription,
     UserMessage,
     UserProfile,
     UserTopic,
 )
+from zerver.models.groups import SystemGroups
+from zerver.models.realms import get_realm
 from zerver.models.recipients import get_direct_message_group_user_ids
 from zerver.tornado.django_api import send_event_on_commit
 
@@ -322,3 +333,123 @@ class ForwardMessagesTest(ZulipTestCase):
         notify.assert_not_called()
         self.assertEqual(callbacks, [])
         self.assertEqual(self.counts(), before)
+
+    def test_limit_and_invalid_ids(self) -> None:
+        for ids in [[True], [2**128]]:
+            with patch("zerver.actions.message_forward.access_message") as access:
+                self.assert_rejected(ids, self.target)
+                access.assert_not_called()
+        ids = [self.send_personal_message(self.author, self.sender, str(i)) for i in range(100)]
+        pairs = forward_messages(self.sender, self.client_info, ids, self.target)
+        self.assertEqual([old for old, new in pairs], ids)
+        self.assertEqual(Message.objects.filter(id__in=[new for old, new in pairs]).count(), 100)
+
+    def test_unsupported_sources(self) -> None:
+        long_id = self.send_personal_message(
+            self.author, self.sender, "x" * settings.MAX_MESSAGE_LENGTH
+        )
+        Message.objects.filter(id=self.first).update(
+            type=Message.MessageType.RESOLVE_TOPIC_NOTIFICATION
+        )
+        hidden = self.send_personal_message(self.author, self.other, "secret")
+        for mid in [long_id, self.first, hidden]:
+            with self.subTest(mid=mid):
+                self.assert_rejected([self.second, mid, self.third], self.target)
+
+    def test_restricted_destinations(self) -> None:
+        nobody = NamedUserGroup.objects.get(
+            realm=self.sender.realm, name=SystemGroups.NOBODY, is_system_group=True
+        )
+        stream = self.subscribe(self.sender, "No new topics")
+        do_change_stream_group_based_setting(
+            stream, "can_create_topic_group", nobody, acting_user=self.example_user("desdemona")
+        )
+        self.assert_rejected(self.ids, Addressee.for_stream_id(stream.id, "new topic"))
+        do_change_realm_permission_group_setting(
+            self.sender.realm, "direct_message_initiator_group", nobody, acting_user=None
+        )
+        self.assert_rejected(
+            self.ids, Addressee.for_user_profiles([self.other, self.example_user("prospero")])
+        )
+
+    def test_private_attachment(self) -> None:
+        url, _ = upload_message_attachment("private.txt", "text/plain", b"private", self.author)
+        mid = self.send_personal_message(self.author, self.sender, f"[private]({url})")
+        path = url.removeprefix("/user_uploads/")
+        attachment = Attachment.objects.get(path_id=path)
+
+        def verify() -> None:
+            self.assertEqual(list(attachment.messages.values_list("id", flat=True)), [mid])
+            self.assertTrue(validate_attachment_request(self.sender, path)[0])
+            self.assertFalse(validate_attachment_request(self.other, path)[0])
+
+        verify()
+        self.assert_rejected([self.first, mid, self.third], self.target)
+        verify()
+
+    def test_client_flags_and_muted_sender(self) -> None:
+        state = UserMessage.objects.get(message_id=self.first, user_profile=self.sender)
+        state.flags.read = True
+        state.flags.starred = True
+        state.save(update_fields=["flags"])
+        api, _ = Client.objects.get_or_create(name="API")
+        for client, read in [(self.client_info, True), (api, False)]:
+            [(_, mid)] = forward_messages(self.sender, client, [self.first], self.target)
+            own = UserMessage.objects.get(message_id=mid, user_profile=self.sender)
+            other = UserMessage.objects.get(message_id=mid, user_profile=self.other)
+            self.assertEqual(bool(own.flags.read), read)
+            self.assertFalse(own.flags.starred)
+            self.assertFalse(other.flags.read)
+            self.assertFalse(other.flags.starred)
+        state.refresh_from_db()
+        self.assertTrue(state.flags.read)
+        self.assertTrue(state.flags.starred)
+        do_mute_user(self.other, self.sender)
+        [(_, mid)] = forward_messages(self.sender, self.client_info, [self.first], self.target)
+        self.assertTrue(UserMessage.objects.get(message_id=mid, user_profile=self.other).flags.read)
+
+    def test_idle_channel_subscriber(self) -> None:
+        stream = self.subscribe(self.sender, "Idle subscriber")
+        self.subscribe(self.other, stream.name)
+        self.soft_deactivate_user(self.other)
+        target = Addressee.for_stream_id(stream.id, "idle")
+        control = self.send_stream_message(self.sender, stream.name, "normal", "idle")
+        [(_, mid)] = forward_messages(self.sender, self.client_info, [self.first], target)
+        self.assertFalse(
+            UserMessage.objects.filter(
+                user_profile=self.other, message_id__in=[control, mid]
+            ).exists()
+        )
+
+    def test_valid_mentions_and_fences(self) -> None:
+        stream = self.subscribe(self.sender, "Literal mentions")
+        self.subscribe(self.other, stream.name)
+        self.send_stream_message(self.other, stream.name, "participating", "test")
+        group = check_add_user_group(
+            self.sender.realm, "forward_group", [self.other], acting_user=self.sender
+        )
+        target = Addressee.for_stream_id(stream.id, "test")
+        for mention, flag in [
+            (f"@**{self.other.full_name}**", "mentioned"),
+            (f"@*{group.name}*", "mentioned"),
+            ("@**all**", "stream_wildcard_mentioned"),
+            ("@**topic**", "topic_wildcard_mentioned"),
+        ]:
+            for size in (3, 5):
+                fence = "`" * size
+                body = f"{fence}text\ninside\n{fence}\n{mention}"
+                source = self.send_stream_message(self.sender, stream.name, body)
+                original = UserMessage.objects.get(message_id=source, user_profile=self.other)
+                self.assertTrue(getattr(original.flags, flag))
+                [(_, mid)] = forward_messages(self.sender, self.client_info, [source], target)
+                copied = UserMessage.objects.get(message_id=mid, user_profile=self.other)
+                self.assertFalse(getattr(copied.flags, flag))
+                self.assertIn(body, copied.message.content)
+
+    def test_cross_realm_stream_instance(self) -> None:
+        foreign = self.make_stream("Other realm", realm=get_realm("lear"))
+        self.assert_rejected(self.ids, Addressee.for_stream(foreign, "test"))
+
+    def test_upload_path_in_literal_text(self) -> None:
+        mid = self.send_personal_message(self.author, self.sender, "The user_uploads/ directory")
+        self.assert_rejected([mid], self.target)
