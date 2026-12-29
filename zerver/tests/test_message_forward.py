@@ -18,8 +18,9 @@ from zerver.actions.streams import do_change_stream_group_based_setting
 from zerver.actions.user_groups import check_add_user_group
 from zerver.lib.addressee import Addressee
 from zerver.lib.attachments import validate_attachment_request
-from zerver.lib.exceptions import JsonableError
+from zerver.lib.exceptions import DirectMessageInitiationError, JsonableError
 from zerver.lib.message import SendMessageRequest
+from zerver.lib.streams import check_for_can_create_topic_group_violation
 from zerver.lib.test_classes import ZulipTestCase
 from zerver.lib.upload import upload_message_attachment
 from zerver.models import (
@@ -58,9 +59,11 @@ class ForwardMessagesTest(ZulipTestCase):
     def counts(self) -> tuple[int, int]:
         return Message.objects.count(), UserMessage.objects.count()
 
-    def assert_rejected(self, ids: list[int], target: Addressee) -> None:
+    def assert_rejected(
+        self, ids: list[int], target: Addressee, error: type[JsonableError] = JsonableError
+    ) -> None:
         before = self.counts()
-        with self.captureOnCommitCallbacks() as callbacks, self.assertRaises(JsonableError):
+        with self.captureOnCommitCallbacks() as callbacks, self.assertRaises(error):
             forward_messages(self.sender, self.client_info, ids, target)
         self.assertEqual(self.counts(), before)
         self.assertEqual(callbacks, [])
@@ -374,15 +377,36 @@ class ForwardMessagesTest(ZulipTestCase):
             realm=self.sender.realm, name=SystemGroups.NOBODY, is_system_group=True
         )
         stream = self.subscribe(self.sender, "No new topics")
-        do_change_stream_group_based_setting(
-            stream, "can_create_topic_group", nobody, acting_user=self.example_user("desdemona")
+        admin = self.example_user("desdemona")
+        everyone = NamedUserGroup.objects.get(
+            realm=self.sender.realm, name=SystemGroups.EVERYONE, is_system_group=True
         )
-        self.assert_rejected(self.ids, Addressee.for_stream_id(stream.id, "new topic"))
+        target = Addressee.for_stream_id(stream.id, "new topic")
+        do_change_stream_group_based_setting(
+            stream, "can_create_topic_group", nobody, acting_user=admin
+        )
+        with patch(
+            "zerver.actions.message_send.check_for_can_create_topic_group_violation",
+            wraps=check_for_can_create_topic_group_violation,
+        ) as check:
+            self.assert_rejected(self.ids, target)
+            check.assert_called_once()
+        do_change_stream_group_based_setting(
+            stream, "can_create_topic_group", everyone, acting_user=admin
+        )
+        self.assertEqual(
+            len(forward_messages(self.sender, self.client_info, self.ids, target)), len(self.ids)
+        )
+        target = Addressee.for_user_profiles([self.other, self.example_user("prospero")])
         do_change_realm_permission_group_setting(
             self.sender.realm, "direct_message_initiator_group", nobody, acting_user=None
         )
-        self.assert_rejected(
-            self.ids, Addressee.for_user_profiles([self.other, self.example_user("prospero")])
+        self.assert_rejected(self.ids, target, DirectMessageInitiationError)
+        do_change_realm_permission_group_setting(
+            self.sender.realm, "direct_message_initiator_group", everyone, acting_user=None
+        )
+        self.assertEqual(
+            len(forward_messages(self.sender, self.client_info, self.ids, target)), len(self.ids)
         )
 
     def test_private_attachment(self) -> None:
